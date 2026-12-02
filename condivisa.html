@@ -73,6 +73,8 @@ input:disabled{opacity:.75;background:var(--bg)}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px 16px;margin:12px 0}
 .msgline{min-height:22px;font-size:14px;margin-top:8px;color:var(--mu)}
 .sub{color:var(--mu);margin:-6px 0 8px}
+.urow{margin:8px 0}
+.mail{font-size:13px;color:var(--mu);word-break:break-all;margin-bottom:6px}
 .pr{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--bd);word-break:break-all}
 #toast{position:fixed;left:12px;right:12px;bottom:calc(84px + env(safe-area-inset-bottom));background:var(--tx);color:var(--bg);padding:12px 14px;border-radius:10px;font-size:14px;display:none;z-index:5}
 </style>
@@ -111,7 +113,7 @@ input:disabled{opacity:.75;background:var(--bg)}
 </div>
 
 <div id="app" hidden>
-  <div class="top"><span id="who"></span><button id="out" class="link">Esci</button></div>
+  <div class="top"><button id="me" class="link"></button><button id="out" class="link">Esci</button></div>
   <main>
     <section id="v-rec" class="view on">
       <h1>Dove sono stato</h1>
@@ -142,6 +144,20 @@ input:disabled{opacity:.75;background:var(--bg)}
       <div class="row2"><div class="grow"><input id="pmail" type="email" placeholder="email@esempio.it"></div><button id="padd" class="btn" style="flex:none">Aggiungi</button></div>
       <div id="pmsg" class="msgline"></div>
       <div id="plist"></div>
+      <h1 style="margin-top:26px">Utenti dell’app</h1>
+      <p class="sub">Qui correggi il nome con cui ognuno compare nell’app, anche sulle registrazioni già fatte. L’email non si cambia da qui: è quella con cui si accede. Per usarne un’altra, aggiungila nell’elenco sopra.</p>
+      <div id="ulist"></div>
+    </section>
+    <section id="v-profile" class="view">
+      <h1>Il mio profilo</h1>
+      <div class="card">
+        <div class="mail" id="pmailme"></div>
+        <label class="f" for="myname">Il tuo nome (come compari agli altri)</label>
+        <input id="myname" type="text" maxlength="60" autocomplete="name">
+        <div id="mymsg" class="msgline"></div>
+        <div class="btns"><button id="mysave" class="btn">Salva</button><button id="myback" class="btn sec">Indietro</button></div>
+      </div>
+      <p class="sub">L’email è quella con cui accedi e non si può cambiare da qui.</p>
     </section>
   </main>
   <nav class="tabs"><button id="t-rec" class="on">Registra</button><button id="t-all">Storico</button><button id="t-places">Luoghi</button><button id="t-people" hidden>Persone</button></nav>
@@ -177,6 +193,9 @@ if(configured){
     saveVisit: r => setDoc(doc(db, `visite`, r.id), clean(r), {merge: true}),
     saveMany: async rs => { for(let i = 0; i < rs.length; i += 400){ const b = writeBatch(db); rs.slice(i, i + 400).forEach(r => b.set(doc(db, `visite`, r.id), clean(r), {merge: true})); await b.commit(); } },
     deleteVisit: id => deleteDoc(doc(db, `visite`, id)),
+    subscribeProfiles: (ok, err) => onSnapshot(collection(db, `utenti`), s => ok(s.docs.map(d => Object.assign(d.data(), {uid: d.id}))), err),
+    saveProfile: p => setDoc(doc(db, `utenti`, p.uid), {uid: p.uid, email: p.email, name: p.name}, {merge: true}),
+    updateAuthName: async n => { if(auth.currentUser) await updateProfile(auth.currentUser, {displayName: n}); },
     subscribeAllowed: (ok, err) => onSnapshot(collection(db, `consentiti`), s => ok(s.docs.map(d => d.id)), err),
     allow: e => setDoc(doc(db, `consentiti`, e), {email: e, addedAt: Date.now()}),
     disallow: e => deleteDoc(doc(db, `consentiti`, e))
@@ -188,7 +207,7 @@ window.__started = true;
 const $ = id => document.getElementById(id);
 const DKEY = `dove_sono_bozza_v2`, LEGACY = `dove_sono_v1`;
 let user = null, isAdmin = false, items = [], draft = null, draftRefs = null, filling = false;
-let unsubV = null, unsubA = null, mode = `in`, streetMode = null;
+let unsubV = null, unsubA = null, unsubP = null, mode = `in`, streetMode = null, profiles = {}, creatingProfile = false, pendingRender = false;
 
 const norm = s => (s || ``).normalize(`NFD`).replace(/[\u0300-\u036f]/g, ``).toLowerCase().replace(/\s+/g, ` `).trim();
 const fmtDate = ts => new Date(ts).toLocaleDateString(`it-IT`, {weekday: `short`, day: `numeric`, month: `long`, year: `numeric`});
@@ -205,7 +224,16 @@ let toastT = null;
 function toast(t, err){ const e = $(`toast`); e.textContent = t; e.style.display = `block`; e.style.background = err ? `var(--er)` : `var(--tx)`; clearTimeout(toastT); toastT = setTimeout(() => { e.style.display = `none`; }, 4500); }
 const canEdit = r => !!user && (isAdmin || r.ownerUid === user.uid);
 const mine = () => items.filter(i => i.ownerUid === (user && user.uid));
-const who = r => r.ownerName || r.ownerEmail || `sconosciuto`;
+const who = r => (profiles[r.ownerUid] && profiles[r.ownerUid].name) || r.ownerName || r.ownerEmail || `sconosciuto`;
+const myName = () => user ? ((profiles[user.uid] && profiles[user.uid].name) || user.name || user.email) : ``;
+function renderMe(){ if(user) $(`me`).textContent = myName() + (isAdmin ? ` · amministratore` : ``); }
+function refreshViews(){
+  const ae = document.activeElement;
+  if(ae && ae.tagName === `INPUT` && ae.closest(`#all, #ulist, #plist`)){ pendingRender = true; return; }
+  pendingRender = false;
+  if(!$(`app`).hidden){ renderMe(); renderHistory(); renderPlaces(); renderPeople(); }
+}
+document.addEventListener(`focusout`, () => { if(pendingRender) setTimeout(refreshViews, 80); });
 
 function migrate(it){
   it.city = it.city || ``; it.street = it.street || ``; it.civic = it.civic || ``; it.name = it.name || ``; it.vat = it.vat || ``; it.status = it.status || ``;
@@ -218,7 +246,7 @@ function migrate(it){
   }
   return it;
 }
-const owned = r => Object.assign({}, r, {ownerUid: user.uid, ownerEmail: user.email, ownerName: user.name || user.email});
+const owned = r => Object.assign({}, r, {ownerUid: user.uid, ownerEmail: user.email, ownerName: myName()});
 const saveRec = r => FB.saveVisit(r).catch(e => toast(`Salvataggio non riuscito: ` + (e.code === `permission-denied` ? `non hai il permesso di modificare questa registrazione.` : `riprova.`), true));
 
 /* ---------- indirizzo (Nominatim) ---------- */
@@ -491,7 +519,23 @@ $(`imp`).addEventListener(`change`, async e => {
 
 /* ---------- Persone autorizzate (solo amministratore) ---------- */
 let allowed = [];
+function renderUsers(){
+  const el = $(`ulist`); el.textContent = ``;
+  const list = Object.values(profiles).sort((a, b) => (a.name || a.email).localeCompare(b.name || b.email));
+  if(!list.length){ const e = document.createElement(`div`); e.className = `empty`; e.textContent = `Nessun utente ha ancora fatto l’accesso.`; el.appendChild(e); return; }
+  list.forEach(p => {
+    const row = document.createElement(`div`); row.className = `item urow`;
+    const mail = document.createElement(`div`); mail.className = `mail`; mail.textContent = p.email + (user && p.uid === user.uid ? ` (tu)` : ``);
+    const inp = document.createElement(`input`); inp.type = `text`; inp.maxLength = 60; inp.value = p.name || ``; inp.autocomplete = `off`;
+    inp.addEventListener(`change`, () => {
+      const n = inp.value.trim(); if(!n){ inp.value = p.name || ``; return; }
+      FB.saveProfile({uid: p.uid, email: p.email, name: n}).then(() => toast(`Nome aggiornato.`)).catch(() => toast(`Non riesco a salvare il nome.`, true));
+    });
+    row.append(mail, inp); el.appendChild(row);
+  });
+}
 function renderPeople(){
+  renderUsers();
   const el = $(`plist`); el.textContent = ``;
   if(!allowed.length){ const e = document.createElement(`div`); e.className = `empty`; e.textContent = `Nessuna persona aggiunta.`; el.appendChild(e); return; }
   allowed.slice().sort().forEach(em => {
@@ -509,20 +553,39 @@ $(`padd`).addEventListener(`click`, async () => {
   catch(e){ pm.textContent = `Non riesco ad aggiungerla: riprova.`; pm.className = `msgline err`; }
 });
 
+/* ---------- profilo personale ---------- */
+$(`mysave`).addEventListener(`click`, () => {
+  const n = $(`myname`).value.trim(), m = $(`mymsg`);
+  if(!n){ m.textContent = `Scrivi un nome.`; m.className = `msgline err`; return; }
+  FB.saveProfile({uid: user.uid, email: user.email, name: n})
+    .then(() => FB.updateAuthName(n).catch(() => {}))
+    .catch(e => { m.textContent = e && e.code === `permission-denied` ? `Non riesco a salvarlo: le regole di Firestore vanno aggiornate.` : `Non riesco a salvarlo: riprova.`; m.className = `msgline err`; });
+  user.name = n; m.textContent = `Nome aggiornato.`; m.className = `msgline`; renderMe();
+});
+$(`myback`).addEventListener(`click`, () => tab(`rec`));
+$(`me`).addEventListener(`click`, () => tab(`profile`));
+
 /* ---------- schermate e accesso ---------- */
 function showScreen(n){ [`boot`, `setup`, `auth`, `verify`, `denied`, `app`].forEach(s => { $(s).hidden = s !== n; }); }
 function tab(name){
-  [`rec`, `all`, `places`, `people`].forEach(n => { $(`v-` + n).classList.toggle(`on`, n === name); $(`t-` + n).classList.toggle(`on`, n === name); });
+  [`rec`, `all`, `places`, `people`, `profile`].forEach(n => { $(`v-` + n).classList.toggle(`on`, n === name); const b = $(`t-` + n); if(b) b.classList.toggle(`on`, n === name); });
   if(name === `all`) renderHistory(); if(name === `places`) renderPlaces(); if(name === `people`) renderPeople();
+  if(name === `profile` && user){ $(`myname`).value = myName(); $(`pmailme`).textContent = user.email; $(`mymsg`).textContent = ``; }
 }
 [`rec`, `all`, `places`, `people`].forEach(n => $(`t-` + n).addEventListener(`click`, () => tab(n)));
 
 const ERR = {
   'auth/invalid-credential': `Email o password non corrette.`, 'auth/wrong-password': `Email o password non corrette.`, 'auth/user-not-found': `Email o password non corrette.`,
   'auth/email-already-in-use': `Esiste già un account con questa email: usa “Accedi”.`, 'auth/weak-password': `Password troppo corta: servono almeno 6 caratteri.`,
-  'auth/invalid-email': `Email non valida.`, 'auth/too-many-requests': `Troppi tentativi: riprova tra qualche minuto.`, 'auth/network-request-failed': `Nessuna connessione.`
+  'auth/invalid-email': `Email non valida.`, 'auth/too-many-requests': `Troppi tentativi: riprova tra qualche minuto.`, 'auth/network-request-failed': `Nessuna connessione.`,
+  'auth/operation-not-allowed': `L’accesso con email e password non è abilitato nel progetto Firebase: abilitalo in Authentication, “Metodo di accesso”.`,
+  'auth/configuration-not-found': `Authentication non è ancora attivato nel progetto Firebase: apri Authentication e premi “Inizia”, poi abilita Email/password.`,
+  'auth/invalid-api-key': `La chiave apiKey in condivisa-config.js non è valida: ricopiala da Firebase.`,
+  'auth/api-key-not-valid.-please-pass-a-valid-api-key.': `La chiave apiKey in condivisa-config.js non è valida: ricopiala da Firebase.`,
+  'auth/unauthorized-domain': `Questo sito non è tra i domini autorizzati: aggiungilo in Authentication, Impostazioni, Domini autorizzati.`,
+  'auth/app-not-authorized': `L’app non è autorizzata con questa chiave: controlla i valori in condivisa-config.js.`
 };
-const authErr = e => ERR[e && e.code] || `Operazione non riuscita. Riprova.`;
+const authErr = e => ERR[e && e.code] || (`Operazione non riuscita` + (e && e.code ? ` (` + e.code + `)` : ``) + `. Riprova.`);
 function setMode(m){
   mode = m; $(`namebox`).hidden = m !== `up`; $(`authgo`).textContent = m === `up` ? `Crea account` : `Accedi`;
   $(`authmode`).textContent = m === `up` ? `Ho già un account` : `Crea un account`; $(`authmsg`).textContent = ``;
@@ -554,13 +617,18 @@ $(`vdone`).addEventListener(`click`, async () => {
 $(`vagain`).addEventListener(`click`, async () => { const m = $(`vmsg`); try { await FB.resendVerify(); m.textContent = `Email inviata di nuovo.`; m.className = `msgline`; } catch(e){ m.textContent = authErr(e); m.className = `msgline err`; } });
 $(`dretry`).addEventListener(`click`, () => { if(user) startApp(user); });
 
-function stopSubs(){ if(unsubV){ unsubV(); unsubV = null; } if(unsubA){ unsubA(); unsubA = null; } items = []; allowed = []; }
+function stopSubs(){ if(unsubV){ unsubV(); unsubV = null; } if(unsubA){ unsubA(); unsubA = null; } if(unsubP){ unsubP(); unsubP = null; } items = []; allowed = []; profiles = {}; creatingProfile = false; }
 function startApp(u){
   stopSubs(); user = u; isAdmin = !!ADMIN && u.email === ADMIN;
-  $(`who`).textContent = (u.name || u.email) + (isAdmin ? ` · amministratore` : ``);
+  renderMe();
   $(`t-people`).hidden = !isAdmin;
   showScreen(`app`); tab(`rec`); loadDraft(); renderDraft(); renderLegacy();
-  unsubV = FB.subscribeVisits(list => { items = list.map(migrate); if(!$(`app`).hidden){ renderHistory(); renderPlaces(); } fillMissing(); }, e => { if(e && e.code === `permission-denied`){ $(`dmail`).textContent = u.email; showScreen(`denied`); } else toast(`Sincronizzazione interrotta: controlla la connessione.`, true); });
+  unsubP = FB.subscribeProfiles(list => {
+    profiles = {}; list.forEach(p => { profiles[p.uid] = p; });
+    if(user && !profiles[user.uid] && !creatingProfile){ creatingProfile = true; FB.saveProfile({uid: user.uid, email: user.email, name: user.name || user.email}).catch(() => {}); }
+    refreshViews();
+  }, () => {});
+  unsubV = FB.subscribeVisits(list => { items = list.map(migrate); refreshViews(); fillMissing(); }, e => { if(e && e.code === `permission-denied`){ $(`dmail`).textContent = u.email; showScreen(`denied`); } else toast(`Sincronizzazione interrotta: controlla la connessione.`, true); });
   if(isAdmin) unsubA = FB.subscribeAllowed(l => { allowed = l; renderPeople(); }, () => {});
 }
 function onUser(u){
